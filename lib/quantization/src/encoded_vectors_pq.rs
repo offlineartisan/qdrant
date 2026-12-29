@@ -4,6 +4,10 @@ use std::arch::aarch64::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 use std::borrow::Cow;
+#[cfg(target_arch = "x86_64")]
+use std::cell::RefCell;
+#[cfg(target_arch = "x86_64")]
+use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,6 +33,38 @@ pub const KMEANS_SAMPLE_SIZE: usize = 10_000;
 pub const KMEANS_MAX_ITERATIONS: usize = 100;
 pub const KMEANS_ACCURACY: f32 = 1e-5;
 pub const CENTROIDS_COUNT: usize = 256;
+
+/// Number of points scored together per L1-tiled accumulator block (`64 * 4 * 4 = 1 KiB` on stack).
+#[cfg(target_arch = "x86_64")]
+const AVX2_BATCH_BLOCK_SIZE: usize = 64;
+
+/// Subvectors per L1-resident LUT tile (`16 * 256 * 4 B = 16 KiB`, half of a 32 KiB L1d cache).
+#[cfg(target_arch = "x86_64")]
+const AVX2_LUT_TILE_SUBVECTORS: usize = 16;
+
+/// Minimum subvectors to enable L1-tiled batching. At `<= 32` subvectors the entire LUT
+/// (`<= 32 KiB`) already fits in L1d, so tiling adds loop overhead without improving locality.
+#[cfg(target_arch = "x86_64")]
+const AVX2_MIN_TILED_SUBVECTORS: usize = 32;
+
+/// Minimum batch size for scattered-vector staging into `score_batch_avx2`.
+#[cfg(target_arch = "x86_64")]
+const AVX2_MIN_SCATTERED_BATCH_POINTS: usize = 16;
+
+/// Minimum contiguous run length to dispatch directly to `score_batch_avx2`.
+#[cfg(target_arch = "x86_64")]
+const AVX2_MIN_RUN_BATCH_POINTS: usize = 32;
+
+/// Cap on the per-thread staging buffer used to pack scattered vectors for L1-tiled scoring.
+#[cfg(target_arch = "x86_64")]
+const AVX2_MAX_STAGE_BYTES: usize = 128 * 1024;
+
+#[cfg(target_arch = "x86_64")]
+thread_local! {
+    /// Reusable staging buffer for packing scattered PQ vectors before L1-tiled AVX2 scoring,
+    /// avoiding a heap allocation per `score_points` call on the HNSW search hot path.
+    static PQ_BATCH_STAGE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 pub struct EncodedVectorsPQ<TStorage: EncodedStorage> {
     encoded_vectors: TStorage,
@@ -501,6 +537,127 @@ impl<TStorage: EncodedStorage> EncodedVectorsPQ<TStorage> {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    fn try_score_points_avx2(
+        &self,
+        query: &EncodedQueryPQ,
+        offsets: &[PointOffsetType],
+        scores: &mut [f32],
+    ) -> std::io::Result<bool> {
+        let stride = self.metadata.vector_division.len();
+        if offsets.len() < AVX2_MIN_SCATTERED_BATCH_POINTS
+            || stride <= AVX2_MIN_TILED_SUBVECTORS
+            || self.metadata.centroids.len() != CENTROIDS_COUNT
+            || stride
+                .checked_mul(CENTROIDS_COUNT)
+                .is_none_or(|lut_needed| query.lut.len() < lut_needed)
+            || !is_x86_feature_detected!("avx2")
+            || !is_x86_feature_detected!("sse4.1")
+        {
+            return Ok(false);
+        }
+
+        if TStorage::prefers_run_scoring(offsets) {
+            HwMetric::Cpu.bump(offsets.len() * stride);
+            self.encoded_vectors
+                .for_each_run(offsets, |first, count, bytes| {
+                    assert_eq!(bytes.len(), count * stride);
+                    if count >= AVX2_MIN_RUN_BATCH_POINTS {
+                        // SAFETY: AVX2 was detected above, `query.lut.len() >= stride * CENTROIDS_COUNT`,
+                        // and `bytes.len() == count * stride` matches `scores[first..first + count]`.
+                        unsafe {
+                            score_batch_avx2(
+                                &query.lut,
+                                &bytes,
+                                stride,
+                                &mut scores[first..first + count],
+                            );
+                        }
+                    } else {
+                        for i in 0..count {
+                            let vector = &bytes[i * stride..(i + 1) * stride];
+                            // SAFETY: SSE4.1 was detected above and `vector` has length `stride`.
+                            scores[first + i] = unsafe { self.score_point_sse(query, vector) };
+                        }
+                    }
+                })?;
+            return Ok(true);
+        }
+
+        let batch_cap = (AVX2_MAX_STAGE_BYTES / stride).min(AVX2_BATCH_BLOCK_SIZE);
+        if batch_cap < AVX2_MIN_SCATTERED_BATCH_POINTS {
+            return Ok(false);
+        }
+
+        PQ_BATCH_STAGE.with(|cell| {
+            let Ok(mut stage) = cell.try_borrow_mut() else {
+                return Ok(false);
+            };
+
+            HwMetric::Cpu.bump(offsets.len() * stride);
+
+            // Grow-only up to `AVX2_MAX_STAGE_BYTES`: every flush fully overwrites its
+            // slice, so keeping capacity avoids re-allocating on every HNSW hop.
+            let needed = batch_cap * stride;
+            if stage.len() < needed {
+                stage.resize(needed, 0);
+            }
+
+            let mut staged = 0usize;
+            let mut out_indices = [0usize; AVX2_BATCH_BLOCK_SIZE];
+            let mut tmp_scores = [0.0_f32; AVX2_BATCH_BLOCK_SIZE];
+
+            self.encoded_vectors
+                .for_each_batch(offsets, |idx, vector| {
+                    assert_eq!(vector.len(), stride);
+                    let dst_start = staged * stride;
+                    stage[dst_start..dst_start + stride].copy_from_slice(&vector);
+                    out_indices[staged] = idx;
+                    staged += 1;
+
+                    if staged == batch_cap {
+                        // SAFETY: AVX2 was detected above, `query.lut.len() >= stride * CENTROIDS_COUNT`,
+                        // and `stage[..staged * stride]` contains `staged` packed vectors of `stride` bytes.
+                        unsafe {
+                            score_batch_avx2(
+                                &query.lut,
+                                &stage[..staged * stride],
+                                stride,
+                                &mut tmp_scores[..staged],
+                            );
+                        }
+                        for k in 0..staged {
+                            scores[out_indices[k]] = tmp_scores[k];
+                        }
+                        staged = 0;
+                    }
+                })?;
+
+            if staged >= AVX2_MIN_SCATTERED_BATCH_POINTS {
+                // SAFETY: same preconditions as the full-batch flush above.
+                unsafe {
+                    score_batch_avx2(
+                        &query.lut,
+                        &stage[..staged * stride],
+                        stride,
+                        &mut tmp_scores[..staged],
+                    );
+                }
+                for k in 0..staged {
+                    scores[out_indices[k]] = tmp_scores[k];
+                }
+            } else {
+                for k in 0..staged {
+                    let vector = &stage[k * stride..(k + 1) * stride];
+                    // SAFETY: SSE4.1 was detected above and `vector` has length `stride`.
+                    scores[out_indices[k]] = unsafe { self.score_point_sse(query, vector) };
+                }
+            }
+
+            Ok(true)
+        })
+    }
+
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     unsafe fn score_point_neon(&self, query: &EncodedQueryPQ, centroids: &[u8]) -> f32 {
         unsafe {
@@ -611,6 +768,28 @@ impl<TStorage: EncodedStorage> EncodedVectors for EncodedVectorsPQ<TStorage> {
         self.score_bytes(True, query, encoded_vector)
     }
 
+    #[inline]
+    fn score_points(
+        &self,
+        query: &Self::EncodedQuery,
+        offsets: &[PointOffsetType],
+        scores: &mut [f32],
+    ) -> std::io::Result<()> {
+        debug_assert_eq!(offsets.len(), scores.len());
+
+        #[cfg(target_arch = "x86_64")]
+        if offsets.len() >= AVX2_MIN_SCATTERED_BATCH_POINTS
+            && self.metadata.vector_division.len() > AVX2_MIN_TILED_SUBVECTORS
+            && self.try_score_points_avx2(query, offsets, scores)?
+        {
+            return Ok(());
+        }
+
+        self.for_each_batch(offsets, |i, vector| {
+            scores[i] = self.score(query, &vector);
+        })
+    }
+
     /// Score two points inside endoded data by their indexes
     /// To find score, this method decode both encoded vectors.
     /// Decocing in PQ is a replacing centroid index by centroid position
@@ -719,6 +898,154 @@ impl<TStorage: EncodedStorage> EncodedVectors for EncodedVectorsPQ<TStorage> {
     }
 }
 
+/// Score a contiguous batch of PQ vectors using L1-tiled 8-wide AVX2 (`__m256`) accumulators.
+///
+/// Packs two points' 4-lane SSE accumulators `[p0_lane0..3, p1_lane0..3]` into one `__m256` and
+/// sweeps 16 subvectors (`16 KiB` LUT tile) across up to 64 points at a time before advancing to
+/// the next tile. Because each point accumulates the exact same 4 lanes in the exact same order
+/// and uses the identical horizontal reduction and scalar tail as `score_point_sse`, every output
+/// score is bit-identical (`to_bits()`) to `score_point_sse`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn score_batch_avx2(lut: &[f32], bytes: &[u8], subvectors: usize, scores: &mut [f32]) {
+    let count = scores.len();
+    if count == 0 {
+        return;
+    }
+
+    assert!(
+        subvectors
+            .checked_mul(CENTROIDS_COUNT)
+            .is_some_and(|needed| lut.len() >= needed)
+    );
+    assert!(
+        count
+            .checked_mul(subvectors)
+            .is_some_and(|needed| bytes.len() >= needed)
+    );
+
+    let lut_ptr = lut.as_ptr();
+    let base = bytes.as_ptr();
+    let m_aligned = (subvectors / 4) * 4;
+    let m_tail = subvectors % 4;
+    let mut acc_buf = [MaybeUninit::<[f32; 4]>::uninit(); AVX2_BATCH_BLOCK_SIZE];
+    let acc_ptr = acc_buf.as_mut_ptr().cast::<f32>();
+
+    // SAFETY: bounds for `lut_ptr` (`subvectors * 256`), `base` (`count * subvectors`), and
+    // `acc_ptr` (`AVX2_BATCH_BLOCK_SIZE * 4` floats) are verified by the assertions above and
+    // loop bounds (`p_count <= AVX2_BATCH_BLOCK_SIZE`, `s0 + 16 <= m_aligned`, `s0 < m_aligned`).
+    // Every `u8` centroid index is `< CENTROIDS_COUNT == 256`.
+    unsafe {
+        let mut p0 = 0usize;
+        while p0 < count {
+            let p_end = (p0 + AVX2_BATCH_BLOCK_SIZE).min(count);
+            let p_count = p_end - p0;
+            let p_base = base.add(p0 * subvectors);
+
+            let mut s0 = 0usize;
+            let mut first_tile = true;
+
+            while s0 + AVX2_LUT_TILE_SUBVECTORS <= m_aligned {
+                let r0 = lut_ptr.add(s0 * CENTROIDS_COUNT);
+                let r4 = r0.add(4 * CENTROIDS_COUNT);
+                let r8 = r0.add(8 * CENTROIDS_COUNT);
+                let r12 = r0.add(12 * CENTROIDS_COUNT);
+
+                let mut i = 0usize;
+                while i + 2 <= p_count {
+                    let c0 = p_base.add(i * subvectors + s0);
+                    let c1 = p_base.add((i + 1) * subvectors + s0);
+                    let mut acc = if first_tile {
+                        _mm256_setzero_ps()
+                    } else {
+                        _mm256_loadu_ps(acc_ptr.add(i * 4))
+                    };
+                    for (r, off) in [(r0, 0usize), (r4, 4), (r8, 8), (r12, 12)] {
+                        let v = _mm256_setr_ps(
+                            *r.add(usize::from(*c0.add(off))),
+                            *r.add(CENTROIDS_COUNT + usize::from(*c0.add(off + 1))),
+                            *r.add(2 * CENTROIDS_COUNT + usize::from(*c0.add(off + 2))),
+                            *r.add(3 * CENTROIDS_COUNT + usize::from(*c0.add(off + 3))),
+                            *r.add(usize::from(*c1.add(off))),
+                            *r.add(CENTROIDS_COUNT + usize::from(*c1.add(off + 1))),
+                            *r.add(2 * CENTROIDS_COUNT + usize::from(*c1.add(off + 2))),
+                            *r.add(3 * CENTROIDS_COUNT + usize::from(*c1.add(off + 3))),
+                        );
+                        acc = _mm256_add_ps(acc, v);
+                    }
+                    _mm256_storeu_ps(acc_ptr.add(i * 4), acc);
+                    i += 2;
+                }
+
+                if i < p_count {
+                    let c0 = p_base.add(i * subvectors + s0);
+                    let mut acc = if first_tile {
+                        _mm_setzero_ps()
+                    } else {
+                        _mm_loadu_ps(acc_ptr.add(i * 4))
+                    };
+                    for (r, off) in [(r0, 0usize), (r4, 4), (r8, 8), (r12, 12)] {
+                        let v = _mm_setr_ps(
+                            *r.add(usize::from(*c0.add(off))),
+                            *r.add(CENTROIDS_COUNT + usize::from(*c0.add(off + 1))),
+                            *r.add(2 * CENTROIDS_COUNT + usize::from(*c0.add(off + 2))),
+                            *r.add(3 * CENTROIDS_COUNT + usize::from(*c0.add(off + 3))),
+                        );
+                        acc = _mm_add_ps(acc, v);
+                    }
+                    _mm_storeu_ps(acc_ptr.add(i * 4), acc);
+                }
+
+                first_tile = false;
+                s0 += AVX2_LUT_TILE_SUBVECTORS;
+            }
+
+            while s0 < m_aligned {
+                let row = lut_ptr.add(s0 * CENTROIDS_COUNT);
+                for i in 0..p_count {
+                    let c0 = p_base.add(i * subvectors + s0);
+                    let mut acc = if first_tile {
+                        _mm_setzero_ps()
+                    } else {
+                        _mm_loadu_ps(acc_ptr.add(i * 4))
+                    };
+                    let v = _mm_setr_ps(
+                        *row.add(usize::from(*c0)),
+                        *row.add(CENTROIDS_COUNT + usize::from(*c0.add(1))),
+                        *row.add(2 * CENTROIDS_COUNT + usize::from(*c0.add(2))),
+                        *row.add(3 * CENTROIDS_COUNT + usize::from(*c0.add(3))),
+                    );
+                    acc = _mm_add_ps(acc, v);
+                    _mm_storeu_ps(acc_ptr.add(i * 4), acc);
+                }
+                first_tile = false;
+                s0 += 4;
+            }
+
+            let tail_lut = lut_ptr.add(m_aligned * CENTROIDS_COUNT);
+            for i in 0..p_count {
+                let mut sum = if first_tile {
+                    0.0_f32
+                } else {
+                    let sum128 = _mm_loadu_ps(acc_ptr.add(i * 4));
+                    let sum64 = _mm_add_ps(sum128, _mm_movehl_ps(sum128, sum128));
+                    let sum32 = _mm_add_ss(sum64, _mm_shuffle_ps(sum64, sum64, 0x55));
+                    _mm_cvtss_f32(sum32)
+                };
+                let c_tail = p_base.add(i * subvectors + m_aligned);
+                let mut row = tail_lut;
+                for k in 0..m_tail {
+                    sum += *row.add(usize::from(*c_tail.add(k)));
+                    row = row.add(CENTROIDS_COUNT);
+                }
+                scores[p0 + i] = sum;
+            }
+
+            p0 = p_end;
+        }
+    }
+}
+
 pub fn get_quantized_vector_size(vector_parameters: &VectorParameters, chunk_size: usize) -> usize {
     (0..vector_parameters.dim).step_by(chunk_size).count()
 }
@@ -769,6 +1096,7 @@ mod sample_tests {
     use std::cell::Cell;
 
     use super::*;
+    use crate::DistanceType;
 
     /// The subsets are what the per-chunk walk produced: the sampled vectors'
     /// components for that chunk, in sample order.
@@ -798,5 +1126,260 @@ mod sample_tests {
         let sample = gather_sample(counted, &[3, 40, 60], 4);
         assert_eq!(sample.len(), 12);
         assert_eq!(reads.get(), 61);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_score_batch_avx2_matches_sse_exact() {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("sse4.1") {
+            return;
+        }
+
+        // Deterministic PRNG covering signed values, -0.0, and subnormals.
+        let mut state = 0x517c_c1b7_2722_0a95_u64;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        let storage = MockStorage::<false> {
+            vectors: Vec::new(),
+            stride: 0,
+            reverse_callbacks: false,
+        };
+        let dummy_pq = EncodedVectorsPQ {
+            encoded_vectors: storage,
+            metadata: Metadata {
+                centroids: vec![Vec::new(); CENTROIDS_COUNT],
+                vector_division: Vec::new(),
+                vector_parameters: VectorParameters {
+                    dim: 0,
+                    distance_type: DistanceType::Dot,
+                    invert: false,
+                    deprecated_count: None,
+                },
+            },
+            metadata_path: None,
+        };
+
+        for subvectors in [
+            0usize, 1, 2, 3, 4, 5, 15, 16, 17, 19, 31, 32, 33, 48, 63, 64, 65, 192,
+        ] {
+            let lut: Vec<f32> = (0..subvectors * CENTROIDS_COUNT)
+                .map(|i| match i % 19 {
+                    0 => -0.0_f32,
+                    1 => f32::from_bits(1),
+                    2 => -f32::from_bits(1),
+                    _ => ((next_u64() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0,
+                })
+                .collect();
+            let query = EncodedQueryPQ { lut };
+
+            for count in [
+                0usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 130,
+            ] {
+                let bytes: Vec<u8> = (0..count * subvectors)
+                    .map(|_| (next_u64() & 0xff) as u8)
+                    .collect();
+                let mut batch_scores = vec![f32::NAN; count];
+                unsafe {
+                    score_batch_avx2(&query.lut, &bytes, subvectors, &mut batch_scores);
+                }
+
+                for i in 0..count {
+                    let expected = unsafe {
+                        dummy_pq
+                            .score_point_sse(&query, &bytes[i * subvectors..(i + 1) * subvectors])
+                    };
+                    assert_eq!(
+                        batch_scores[i].to_bits(),
+                        expected.to_bits(),
+                        "subvectors={subvectors} count={count} i={i}"
+                    );
+                }
+            }
+        }
+    }
+
+    struct MockStorage<const PREFER_RUNS: bool> {
+        vectors: Vec<u8>,
+        stride: usize,
+        reverse_callbacks: bool,
+    }
+
+    impl<const PREFER_RUNS: bool> EncodedStorage for MockStorage<PREFER_RUNS> {
+        fn is_in_ram_or_mmap() -> bool {
+            false
+        }
+
+        fn is_cold(&self) -> bool {
+            true
+        }
+
+        fn vectors_count(&self) -> usize {
+            self.vectors.len().checked_div(self.stride).unwrap_or(0)
+        }
+
+        fn heap_size_bytes(&self) -> usize {
+            self.vectors.len()
+        }
+
+        fn get_vector_data(&self, index: PointOffsetType) -> Cow<'_, [u8]> {
+            let start = usize::try_from(index).unwrap() * self.stride;
+            Cow::Owned(self.vectors[start..start + self.stride].to_vec())
+        }
+
+        fn get_vector_data_opt(&self, index: PointOffsetType) -> Option<Cow<'_, [u8]>> {
+            let start = usize::try_from(index).unwrap() * self.stride;
+            self.vectors
+                .get(start..start + self.stride)
+                .map(|s| Cow::Owned(s.to_vec()))
+        }
+
+        fn for_each_batch(
+            &self,
+            offsets: &[PointOffsetType],
+            mut callback: impl FnMut(usize, Cow<'_, [u8]>),
+        ) -> std::io::Result<()> {
+            if self.reverse_callbacks {
+                for (idx, &offset) in offsets.iter().enumerate().rev() {
+                    callback(idx, self.get_vector_data(offset));
+                }
+            } else {
+                for (idx, &offset) in offsets.iter().enumerate() {
+                    callback(idx, self.get_vector_data(offset));
+                }
+            }
+            Ok(())
+        }
+
+        fn prefers_contiguous_reads() -> bool {
+            PREFER_RUNS
+        }
+
+        fn for_each_run(
+            &self,
+            offsets: &[PointOffsetType],
+            mut callback: impl FnMut(usize, usize, Cow<'_, [u8]>),
+        ) -> std::io::Result<()> {
+            // Split into alternating small (< 32) and large (>= 32) runs and deliver in reverse
+            // order to mirror async completion reordering.
+            let mut runs = Vec::new();
+            let mut pos = 0;
+            let mut toggle = false;
+            while pos < offsets.len() {
+                let want = if toggle { 35 } else { 7 };
+                let count = (offsets.len() - pos).min(want);
+                runs.push((pos, count));
+                pos += count;
+                toggle = !toggle;
+            }
+            if self.reverse_callbacks {
+                runs.reverse();
+            }
+            for (first, count) in runs {
+                let mut packed = Vec::with_capacity(count * self.stride);
+                for &offset in &offsets[first..first + count] {
+                    packed.extend_from_slice(&self.get_vector_data(offset));
+                }
+                callback(first, count, Cow::Owned(packed));
+            }
+            Ok(())
+        }
+
+        fn files(&self) -> Vec<PathBuf> {
+            Vec::new()
+        }
+
+        fn immutable_files(&self) -> Vec<PathBuf> {
+            Vec::new()
+        }
+    }
+
+    /// Out-of-order `Cow::Owned` callbacks on both `for_each_batch` (scattered/async) and
+    /// `for_each_run` (`prefers_contiguous_reads`, e.g. io_uring) must produce scores bit-identical
+    /// to per-point scoring across multiple stage flushes, mixed run lengths, and trailing remainders.
+    #[test]
+    fn test_score_points_out_of_order_owned_callbacks() {
+        let mut state = 0x1234_5678_9abc_def0_u64;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        let stride = 65usize;
+        let total_vecs = 200usize;
+        let vectors: Vec<u8> = (0..total_vecs * stride)
+            .map(|_| (next_u64() & 0xff) as u8)
+            .collect();
+        let lut: Vec<f32> = (0..stride * CENTROIDS_COUNT)
+            .map(|_| ((next_u64() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0)
+            .collect();
+
+        let make_metadata = || Metadata {
+            centroids: vec![Vec::new(); CENTROIDS_COUNT],
+            vector_division: (0..stride).map(|i| i..i + 1).collect(),
+            vector_parameters: VectorParameters {
+                dim: stride,
+                distance_type: DistanceType::Dot,
+                invert: false,
+                deprecated_count: None,
+            },
+        };
+
+        let pq_batch = EncodedVectorsPQ {
+            encoded_vectors: MockStorage::<false> {
+                vectors: vectors.clone(),
+                stride,
+                reverse_callbacks: true,
+            },
+            metadata: make_metadata(),
+            metadata_path: None,
+        };
+        let pq_runs = EncodedVectorsPQ {
+            encoded_vectors: MockStorage::<true> {
+                vectors,
+                stride,
+                reverse_callbacks: true,
+            },
+            metadata: make_metadata(),
+            metadata_path: None,
+        };
+        let query = EncodedQueryPQ { lut };
+
+        // Covers below threshold (15), exact threshold (16), odd above threshold (17),
+        // > 1 block + <16 tail (67), > 1 block + >=16 tail (81), and > 2 blocks with duplicates (135).
+        for len in [0usize, 1, 15, 16, 17, 64, 65, 67, 81, 135] {
+            let offsets: Vec<PointOffsetType> = (0..len)
+                .map(|i| ((i * 37 + 13) % total_vecs) as PointOffsetType)
+                .collect();
+            let mut batch_scores = vec![f32::NAN; len];
+            let mut run_scores = vec![f32::NAN; len];
+            let _scope = common::ambient::test_guard();
+            pq_batch
+                .score_points(&query, &offsets, &mut batch_scores)
+                .unwrap();
+            pq_runs
+                .score_points(&query, &offsets, &mut run_scores)
+                .unwrap();
+
+            for (i, &offset) in offsets.iter().enumerate() {
+                let expected = pq_batch.score(&query, &pq_batch.get_quantized_vector(offset));
+                assert_eq!(
+                    batch_scores[i].to_bits(),
+                    expected.to_bits(),
+                    "batch len={len} i={i} offset={offset}"
+                );
+                assert_eq!(
+                    run_scores[i].to_bits(),
+                    expected.to_bits(),
+                    "runs len={len} i={i} offset={offset}"
+                );
+            }
+        }
     }
 }

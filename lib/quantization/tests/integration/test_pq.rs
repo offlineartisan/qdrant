@@ -382,4 +382,94 @@ mod tests {
             println!("Finished iteration {i}");
         }
     }
+
+    /// Batched `score_points` (both contiguous-run and scattered paths) must reproduce
+    /// per-point `score_point` bit-exactly across distances, inversions, dimensions
+    /// above and below the L1 tiling threshold, and varied offset patterns.
+    #[test]
+    fn test_pq_score_points_matches_score_point() {
+        let vectors_count = 300usize;
+        for (distance_type, invert) in [
+            (DistanceType::Dot, false),
+            (DistanceType::Cosine, false),
+            (DistanceType::L2, true),
+            (DistanceType::L1, true),
+        ] {
+            for dim in [16usize, 32, 33, 48, 65, 96] {
+                let mut rng = rand::rngs::StdRng::seed_from_u64(42 + dim as u64);
+                let vector_data: Vec<Vec<f32>> = (0..vectors_count)
+                    .map(|_| (0..dim).map(|_| rng.random_range(-1.0..1.0)).collect())
+                    .collect();
+                let query: Vec<f32> = (0..dim).map(|_| rng.random_range(-1.0..1.0)).collect();
+
+                let vector_parameters = VectorParameters {
+                    dim,
+                    deprecated_count: None,
+                    distance_type,
+                    invert,
+                };
+                let quantized_vector_size =
+                    encoded_vectors_pq::get_quantized_vector_size(&vector_parameters, 1);
+                let encoded = EncodedVectorsPQ::encode(
+                    vector_data.iter(),
+                    std::iter::repeat_n(true, vectors_count),
+                    TestEncodedStorageBuilder::new(None, quantized_vector_size),
+                    &vector_parameters,
+                    1,
+                    1,
+                    None,
+                    &AtomicBool::new(false),
+                )
+                .unwrap();
+                let encoded_query = encoded.encode_query(&query);
+
+                let _scope = ambient::test_guard();
+                let expected: Vec<f32> = (0..vectors_count as u32)
+                    .map(|id| encoded.score_point(&encoded_query, id))
+                    .collect();
+
+                let patterns: Vec<(&str, Vec<u32>)> = vec![
+                    ("empty", Vec::new()),
+                    ("single", vec![7]),
+                    ("small_7", vec![19, 3, 100, 42, 0, 299, 17]),
+                    ("contiguous_16", (10..26).collect()),
+                    ("contiguous_64", (0..64).collect()),
+                    ("contiguous_130", (5..135).collect()),
+                    ("descending_65", (0..65).rev().collect()),
+                    (
+                        "scattered_32",
+                        (0..32)
+                            .map(|i| ((i * 29 + 5) % vectors_count) as u32)
+                            .collect(),
+                    ),
+                    (
+                        "scattered_75_dups",
+                        (0..75).map(|i| ((i * 17 + 11) % 50) as u32).collect(),
+                    ),
+                    (
+                        "mixed_runs",
+                        (0..20)
+                            .chain(100..103)
+                            .chain(200..240)
+                            .chain([5, 9, 12])
+                            .collect(),
+                    ),
+                ];
+
+                for (name, offsets) in patterns {
+                    let mut scores = vec![f32::NAN; offsets.len()];
+                    encoded
+                        .score_points(&encoded_query, &offsets, &mut scores)
+                        .unwrap();
+                    for (i, &id) in offsets.iter().enumerate() {
+                        assert_eq!(
+                            scores[i].to_bits(),
+                            expected[id as usize].to_bits(),
+                            "distance={distance_type:?} invert={invert} dim={dim} pattern={name} i={i} id={id}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
